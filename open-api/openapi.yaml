@@ -13,6 +13,25 @@ servers:
     description: Rank Calculator Service (Stateless Internal Engine)
 
 paths:
+  /api/v1/health:
+    get:
+      summary: Service liveness and database connectivity check
+      tags: [Observability]
+      security: []
+      responses:
+        '200':
+          description: Service is healthy (and PostgreSQL connection verified where applicable)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '503':
+          description: Service or backing database is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
   /api/v1/auth/login:
     post:
       summary: Authenticate player and issue JWT token
@@ -126,6 +145,11 @@ paths:
           required: true
           schema:
             type: string
+        - name: X-Player-Id
+          in: header
+          required: true
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -138,6 +162,36 @@ paths:
       responses:
         '200':
           description: Captain transferred
+        '400':
+          description: Self-transfer or invalid payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorDto'
+        '401':
+          description: Missing or invalid JWT Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorDto'
+        '403':
+          description: Only the current captain can transfer captaincy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorDto'
+        '404':
+          description: Roster or target member not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorDto'
+        '409':
+          description: Roster is not in DRAFT state (LOCKED or ARCHIVED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorDto'
 
   /api/v1/rosters/{id}/lock:
     post:
@@ -444,3 +498,28 @@ components:
           type: integer
         isAfk:
           type: boolean
+
+    HealthResponse:
+      type: object
+      required: [status, service, database]
+      properties:
+        status:
+          type: string
+          enum: [UP, DOWN]
+        service:
+          type: string
+          example: roster-service
+        database:
+          type: string
+          enum: [UP, DOWN, N/A]
+
+    ErrorDto:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          example: FORBIDDEN_NOT_CAPTAIN
+        message:
+          type: string
+          example: Only roster captain (p-001) can perform this action

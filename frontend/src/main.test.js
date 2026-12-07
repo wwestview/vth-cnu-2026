@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { renderRosterUI, isValidMatchResult, resolveHalUrl } from './main.js';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { renderRosterUI, isValidMatchResult, resolveHalUrl, transferCaptain, prewarmCloudServices } from './main.js';
 
 describe('HATEOAS UI Contract Tests (ua.cdu.edu.fotius.fspm.valorant)', () => {
     beforeEach(() => {
@@ -131,5 +131,202 @@ describe('resolveHalUrl (follow links, never rebuild routes)', () => {
         const out = resolveHalUrl('/api/v1/rosters/r-101/lock');
         expect(out.endsWith('/api/v1/rosters/r-101/lock')).toBe(true);
         expect(out).not.toBe('/api/v1/rosters/r-101/lock'); // something was prefixed
+    });
+});
+
+describe('HATEOAS Captain Transfer (PUT /rosters/{id}/captain)', () => {
+    const draftRosterAsCaptain = {
+        id: 'r-101',
+        captainId: 'p-001',
+        mapName: 'Ascent',
+        status: 'DRAFT',
+        members: [
+            { slot: 1, playerId: 'p-001', playerTag: 'ProGamer#EUW', agentKey: 'jett', roleType: 'CAPTAIN' },
+            { slot: 2, playerId: 'p-002', playerTag: 'Sniper#EUW', agentKey: 'omen', roleType: 'PLAYER' }
+        ],
+        _links: {
+            self: { href: '/api/v1/rosters/r-101', method: 'GET' },
+            transfer_captain: { href: '/api/v1/rosters/r-101/captain', method: 'PUT' },
+            lock_in: { href: '/api/v1/rosters/r-101/lock', method: 'POST' }
+        }
+    };
+
+    beforeEach(() => {
+        document.body.innerHTML = `
+            <div id="auth-box"></div>
+            <div id="user-select"></div>
+            <div id="roster-header"></div>
+            <div id="agents-grid"></div>
+            <div id="hateoas-actions"></div>
+            <div id="match-result-card"></div>
+        `;
+        localStorage.setItem('jwt_token', 'jwt-token-for-ProGamer#EUW');
+        localStorage.setItem('user_id', 'p-001');
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        localStorage.clear();
+    });
+
+    it('GIVEN _links.transfer_captain present THEN renders Make Captain only for non-captain members', () => {
+        renderRosterUI(draftRosterAsCaptain);
+        const buttons = Array.from(document.querySelectorAll('[data-action="transfer-captain"]'));
+        expect(buttons).toHaveLength(1);
+        expect(buttons[0].dataset.playerId).toBe('p-002');
+    });
+
+    it('GIVEN _links.transfer_captain absent THEN does NOT render Make Captain buttons (Pure View)', () => {
+        const nonCaptainRoster = {
+            ...draftRosterAsCaptain,
+            _links: { self: { href: '/api/v1/rosters/r-101', method: 'GET' } }
+        };
+        renderRosterUI(nonCaptainRoster);
+        expect(document.querySelectorAll('[data-action="transfer-captain"]')).toHaveLength(0);
+    });
+
+    it('GIVEN 200 OK THEN calls PUT _links.transfer_captain and performs Re-GET to refresh _links', async () => {
+        renderRosterUI(draftRosterAsCaptain);
+
+        const refreshedRosterAfterTransfer = {
+            ...draftRosterAsCaptain,
+            captainId: 'p-002',
+            members: [
+                { slot: 1, playerId: 'p-001', playerTag: 'ProGamer#EUW', agentKey: 'jett', roleType: 'PLAYER' },
+                { slot: 2, playerId: 'p-002', playerTag: 'Sniper#EUW', agentKey: 'omen', roleType: 'CAPTAIN' }
+            ],
+            _links: {
+                self: { href: '/api/v1/rosters/r-101', method: 'GET' }
+            }
+        };
+
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce({ ok: true, status: 200 })
+            .mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                json: async () => refreshedRosterAfterTransfer
+            });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const result = await transferCaptain('p-002');
+
+        expect(result).toEqual({ ok: true, status: 200 });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+
+        const [putUrl, putOptions] = fetchMock.mock.calls[0];
+        expect(putUrl).toContain('/api/v1/rosters/r-101/captain');
+        expect(putOptions.method).toBe('PUT');
+        expect(putOptions.headers['X-Player-Id']).toBe('p-001');
+        expect(putOptions.headers['Authorization']).toBe('Bearer jwt-token-for-ProGamer#EUW');
+        expect(JSON.parse(putOptions.body)).toEqual({ newCaptainId: 'p-002' });
+
+        const [reGetUrl] = fetchMock.mock.calls[1];
+        expect(reGetUrl).toContain('/api/v1/rosters/r-101');
+
+        // Former captain must no longer see captain-only buttons after Re-GET
+        expect(document.querySelectorAll('[data-action="transfer-captain"]')).toHaveLength(0);
+        expect(document.getElementById('lock-btn')).toBeNull();
+        expect(document.getElementById('match-result-card').textContent).toContain('Captain Transferred');
+    });
+
+    it('GIVEN 400 Bad Request THEN displays ErrorDto message and does NOT trigger Re-GET', async () => {
+        renderRosterUI(draftRosterAsCaptain);
+
+        const fetchMock = vi.fn().mockResolvedValueOnce({
+            ok: false,
+            status: 400,
+            text: async () => JSON.stringify({
+                code: 'SELF_CAPTAIN_TRANSFER',
+                message: 'newCaptainId must differ from the current captain ID'
+            })
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const result = await transferCaptain('p-001');
+
+        expect(result.ok).toBe(false);
+        expect(result.status).toBe(400);
+        expect(result.code).toBe('SELF_CAPTAIN_TRANSFER');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        const cardText = document.getElementById('match-result-card').textContent;
+        expect(cardText).toContain('Invalid Captain Transfer (400)');
+        expect(cardText).toContain('newCaptainId must differ from the current captain ID');
+    });
+
+    it('GIVEN 403 Forbidden THEN displays access denied ErrorDto message', async () => {
+        renderRosterUI(draftRosterAsCaptain);
+
+        const fetchMock = vi.fn().mockResolvedValueOnce({
+            ok: false,
+            status: 403,
+            text: async () => JSON.stringify({
+                code: 'FORBIDDEN_NOT_CAPTAIN',
+                message: 'Only roster captain (p-001) can perform this action'
+            })
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const result = await transferCaptain('p-002');
+
+        expect(result.ok).toBe(false);
+        expect(result.status).toBe(403);
+        expect(result.code).toBe('FORBIDDEN_NOT_CAPTAIN');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        const cardText = document.getElementById('match-result-card').textContent;
+        expect(cardText).toContain('Captain Transfer Forbidden (403)');
+        expect(cardText).toContain('Only roster captain (p-001) can perform this action');
+    });
+
+    it('GIVEN 409 Conflict (LOCKED / ARCHIVED) THEN displays state conflict ErrorDto message', async () => {
+        renderRosterUI(draftRosterAsCaptain);
+
+        const fetchMock = vi.fn().mockResolvedValueOnce({
+            ok: false,
+            status: 409,
+            text: async () => JSON.stringify({
+                code: 'ROSTER_NOT_IN_DRAFT',
+                message: 'Cannot transfer captain when roster status is LOCKED'
+            })
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const result = await transferCaptain('p-002');
+
+        expect(result.ok).toBe(false);
+        expect(result.status).toBe(409);
+        expect(result.code).toBe('ROSTER_NOT_IN_DRAFT');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        const cardText = document.getElementById('match-result-card').textContent;
+        expect(cardText).toContain('Roster State Conflict (409)');
+        expect(cardText).toContain('Cannot transfer captain when roster status is LOCKED');
+    });
+});
+
+describe('prewarmCloudServices (/api/v1/health)', () => {
+    beforeEach(() => {
+        document.body.innerHTML = '';
+    });
+
+    afterEach(() => {
+        vi.unstubAllEnvs();
+        vi.restoreAllMocks();
+        vi.resetModules();
+    });
+
+    it('calls /api/v1/health on both configured backend services', async () => {
+        vi.stubEnv('VITE_ROSTER_SERVICE_URL', 'http://localhost:8080');
+        vi.stubEnv('VITE_ANALYTICS_SERVICE_URL', 'http://localhost:8081');
+        vi.resetModules();
+
+        const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const { prewarmCloudServices: freshPrewarm } = await import('./main.js');
+        freshPrewarm();
+
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(fetchMock).toHaveBeenCalledWith('http://localhost:8080/api/v1/health');
+        expect(fetchMock).toHaveBeenCalledWith('http://localhost:8081/api/v1/health');
     });
 });
